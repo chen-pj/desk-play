@@ -1,0 +1,6 @@
+{
+  "name": "DeskPlay 辦公室雙人對戰室",
+  "description": "免下載、同網域即開即玩與邀請連結即時連線的雙人辦公室小遊戲空間，支援手機與電腦瀏覽器，包含投籃、賽車、你畫我猜、賓果與五子棋。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
