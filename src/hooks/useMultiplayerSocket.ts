@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Peer, { type DataConnection } from 'peerjs';
 import { HostRoomEngine } from '../engine/hostEngine';
 import type {
+  AvatarId,
   ClientMessage,
   DrawStroke,
   GameId,
@@ -50,6 +51,11 @@ export interface SketchDeltaHandlers {
   onClear: () => void;
 }
 
+export interface SpaceDoodleHandlers {
+  onStroke: (stroke: DrawStroke) => void;
+  onClear: () => void;
+}
+
 export function useMultiplayerSocket() {
   const [status, setStatus] = useState<'idle' | 'connecting' | 'connected' | 'reconnecting'>('idle');
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
@@ -63,6 +69,7 @@ export function useMultiplayerSocket() {
   const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clientIdRef = useRef<string>(getOrCreateTabClientId());
   const sketchHandlersRef = useRef<SketchDeltaHandlers | null>(null);
+  const spaceDoodleHandlersRef = useRef<SpaceDoodleHandlers | null>(null);
 
   const cleanupPeer = useCallback(() => {
     if (keepaliveRef.current) {
@@ -104,11 +111,39 @@ export function useMultiplayerSocket() {
   }, []);
 
   useEffect(() => {
-    return () => cleanupPeer();
+    const handleUnload = () => {
+      if (guestSideConnRef.current?.open) {
+        try {
+          guestSideConnRef.current.send({ type: 'room:leave' } satisfies ClientMessage);
+        } catch {
+          // ignore
+        }
+      }
+      if (hostSideGuestConnRef.current?.open) {
+        try {
+          hostSideGuestConnRef.current.send({
+            type: 'room:closed',
+            reason: '主持人已離開空間。',
+          } satisfies ServerMessage);
+        } catch {
+          // ignore
+        }
+      }
+      cleanupPeer();
+    };
+    window.addEventListener('beforeunload', handleUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+      cleanupPeer();
+    };
   }, [cleanupPeer]);
 
   const registerSketchHandlers = useCallback((handlers: SketchDeltaHandlers | null) => {
     sketchHandlersRef.current = handlers;
+  }, []);
+
+  const registerSpaceDoodleHandlers = useCallback((handlers: SpaceDoodleHandlers | null) => {
+    spaceDoodleHandlersRef.current = handlers;
   }, []);
 
   const clearError = useCallback(() => setErrorMsg(null), []);
@@ -129,6 +164,10 @@ export function useMultiplayerSocket() {
       sketchHandlersRef.current?.onUndo();
     } else if (msg.type === 'sketch:clear_delta') {
       sketchHandlersRef.current?.onClear();
+    } else if (msg.type === 'space:doodle_delta') {
+      spaceDoodleHandlersRef.current?.onStroke(msg.stroke);
+    } else if (msg.type === 'space:doodle_clear_delta') {
+      spaceDoodleHandlersRef.current?.onClear();
     } else if (msg.type === 'error') {
       setErrorMsg(msg.message);
     }
@@ -151,12 +190,31 @@ export function useMultiplayerSocket() {
   );
 
   const createRoom = useCallback(
-    (gameId: GameId, playerName: string) => {
+    (gameId: GameId, playerName: string, avatarId: AvatarId, vsAi = false, sketchRounds = 4) => {
       cleanupPeer();
       setErrorMsg(null);
-      setStatus('connecting');
+      const safeName = (playerName || '成員一').trim().slice(0, 16) || '成員一';
 
-      const safeName = (playerName || '玩家一').trim().slice(0, 16) || '玩家一';
+      if (vsAi) {
+        const code = generateRoomCode();
+        const engine = new HostRoomEngine(
+          code,
+          gameId,
+          true,
+          safeName,
+          avatarId,
+          clientIdRef.current,
+          (snapshot) => setRoom(snapshot),
+          () => {},
+          sketchRounds
+        );
+        engineRef.current = engine;
+        setStatus('connected');
+        setRoom(engine.getSnapshot(0));
+        return;
+      }
+
+      setStatus('connecting');
       let retries = 0;
 
       const tryCreate = () => {
@@ -168,7 +226,7 @@ export function useMultiplayerSocket() {
           if (peerRef.current === peer && !peer.open) {
             cleanupPeer();
             setStatus('idle');
-            setErrorMsg('無法連線至對戰信令伺服器，請檢查網路狀態後再試一次。');
+            setErrorMsg('無法連線至連線通道伺服器，請檢查網路狀態後再試一次。');
           }
         }, 12000);
 
@@ -182,17 +240,18 @@ export function useMultiplayerSocket() {
           const engine = new HostRoomEngine(
             code,
             gameId,
+            false,
             safeName,
+            avatarId,
             clientIdRef.current,
-            (snapshot) => {
-              setRoom(snapshot);
-            },
+            (snapshot) => setRoom(snapshot),
             (serverMsg) => {
               const gConn = hostSideGuestConnRef.current;
               if (gConn && gConn.open) {
                 gConn.send(serverMsg);
               }
-            }
+            },
+            sketchRounds
           );
           engineRef.current = engine;
           setRoom(engine.getSnapshot(0));
@@ -216,9 +275,9 @@ export function useMultiplayerSocket() {
             if (!eng) return;
 
             if (msg.type === 'room:join') {
-              const result = eng.joinGuest(msg.playerName, msg.clientId);
+              const result = eng.joinGuest(msg.playerName, msg.avatarId, msg.clientId);
               if (!result.ok) {
-                conn.send({ type: 'error', message: result.error || '無法加入房間' } satisfies ServerMessage);
+                conn.send({ type: 'error', message: result.error || '無法加入空間' } satisfies ServerMessage);
                 setTimeout(() => conn.close(), 300);
                 return;
               }
@@ -271,7 +330,7 @@ export function useMultiplayerSocket() {
   );
 
   const joinRoom = useCallback(
-    (code: string, playerName: string) => {
+    (code: string, playerName: string, avatarId: AvatarId) => {
       const cleanCode = code.trim().toUpperCase();
       if (!cleanCode) return;
 
@@ -279,7 +338,7 @@ export function useMultiplayerSocket() {
       setErrorMsg(null);
       setStatus('connecting');
 
-      const safeName = (playerName || '挑戰者').trim().slice(0, 16) || '挑戰者';
+      const safeName = (playerName || '成員二').trim().slice(0, 16) || '成員二';
       const peer = new Peer(PEER_OPTIONS);
       peerRef.current = peer;
 
@@ -287,7 +346,7 @@ export function useMultiplayerSocket() {
         if (peerRef.current === peer) {
           cleanupPeer();
           setStatus('idle');
-          setErrorMsg(`連線逾時：找不到房號 ${cleanCode}，請確認房主頁面仍保持開啟。`);
+          setErrorMsg(`連線逾時：找不到空間代碼 ${cleanCode}，請確認發起人頁面仍保持開啟。`);
         }
       }, 12000);
 
@@ -310,6 +369,7 @@ export function useMultiplayerSocket() {
             type: 'room:join',
             code: cleanCode,
             playerName: safeName,
+            avatarId,
             clientId: clientIdRef.current,
           } satisfies ClientMessage);
 
@@ -332,7 +392,7 @@ export function useMultiplayerSocket() {
         conn.on('close', () => {
           if (guestSideConnRef.current === conn) {
             setStatus('reconnecting');
-            setErrorMsg('與房主的連線已中斷（對方可能已離開或關閉網頁）。');
+            setErrorMsg('與對方的連線已中斷（對方已關閉頁面）。');
           }
         });
       });
@@ -345,9 +405,9 @@ export function useMultiplayerSocket() {
         cleanupPeer();
         setStatus('idle');
         if (err.type === 'peer-unavailable') {
-          setErrorMsg(`找不到房號 ${cleanCode}，請確認房主是否仍在房間內或連結是否正確。`);
+          setErrorMsg(`找不到代碼 ${cleanCode}，請確認對方是否仍在空間內或連結是否正確。`);
         } else {
-          setErrorMsg('無法加入房間，請確認網路連線後重試。');
+          setErrorMsg('無法加入空間，請確認網路連線後重試。');
         }
       });
     },
@@ -358,7 +418,7 @@ export function useMultiplayerSocket() {
     if (hostSideGuestConnRef.current?.open) {
       hostSideGuestConnRef.current.send({
         type: 'room:closed',
-        reason: '房主已結束並關閉房間。',
+        reason: '主持人已關閉此協作空間。',
       } satisfies ServerMessage);
     }
     if (guestSideConnRef.current?.open) {
@@ -382,5 +442,6 @@ export function useMultiplayerSocket() {
     joinRoom,
     leaveRoom,
     registerSketchHandlers,
+    registerSpaceDoodleHandlers,
   };
 }
